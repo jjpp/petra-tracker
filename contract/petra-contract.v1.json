@@ -30,6 +30,7 @@
     "personEventType": [
       0,
       1,
+      2,
       3
     ]
   },
@@ -187,6 +188,6 @@
   "notes": {
     "coordinates": "addresses[].coordinates are integers scaled by 1e7 (x=lon, y=lat); status.gpsPositions are plain decimal degrees (x=lon, y=lat).",
     "detail_vs_list": "Only the order_detail response carries status.gpsPositions; only the order_list response carries persons[] events.",
-    "personEventType": "3 = car arrived at pickup, 0 = passenger picked up, 1 = passenger dropped off."
+    "personEventType": "3 = car arrived at pickup, 0 = passenger picked up, 1 = passenger dropped off, 2 = no-show: the driver ended the trip without the passenger (inferred from one trip: status completed, no pickup event)."
   }
 }

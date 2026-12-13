@@ -17,6 +17,7 @@ from custom_components.petra_tracker.const import (
     EVENT_ETA_CHANGED,
     EVENT_SCHEMA_DRIFT,
     EVENT_STATE_CHANGED,
+    OPT_CAR_CHANGE_SETTLE_S,
     OPT_TELEMETRY,
 )
 from custom_components.petra_tracker.core.telemetry import REDACTED
@@ -408,6 +409,41 @@ async def test_car_change_and_unknown_location_in_ha(hass, aioclient_mock, froze
     await refresh(hass, entry)
     eta = hass.states.get(ETA)
     assert eta.state == "unknown" and eta.attributes["location_known"] is False
+    assert not changed  # announced once the new car kept the trip for 30 s
+    frozen.move_to(ASSIGNED + timedelta(minutes=2, seconds=30))
+    await refresh(hass, entry)
     assert [(e.data["old_car_no"], e.data["car_no"]) for e in changed] == [
         (syn.CAR_NO, syn.CAR_NO + 1)
     ]
+
+
+async def test_no_show_in_ha_without_schema_alert(hass, aioclient_mock, frozen):
+    frozen.move_to(syn.PICKUP_TIME)
+    waiting = syn.order(combined="arrived", state="customer", car_no=syn.CAR_NO, assigned=ASSIGNED,
+                        events=[(3, syn.PICKUP_TIME)])
+    here = [(syn.PICKUP_TIME, *syn.PICKUP)]
+    mock_api(aioclient_mock, syn.order_list(waiting), syn.detail(waiting, here))
+    entry = await setup(hass)
+    states = async_capture_events(hass, EVENT_STATE_CHANGED)
+    drift = async_capture_events(hass, EVENT_SCHEMA_DRIFT)
+
+    ended = syn.PICKUP_TIME + timedelta(minutes=1)
+    frozen.move_to(ended)
+    done = syn.order(combined="completed", car_no=syn.CAR_NO, assigned=ASSIGNED, ended=ended,
+                     events=[(3, syn.PICKUP_TIME), (2, ended)])
+    mock_api(aioclient_mock, syn.order_list(done), syn.detail(done, here))
+    await refresh(hass, entry)
+    assert hass.states.get(STATUS).state == "no_show"
+    assert hass.states.get(ACTIVE).state == "off"
+    assert [e.data["new_status"] for e in states] == ["no_show"] and not drift
+
+
+async def test_car_change_can_be_announced_at_once(hass, aioclient_mock, frozen):
+    frozen.move_to(ASSIGNED + timedelta(minutes=1))
+    mock_api(aioclient_mock, *arriving(ASSIGNED + timedelta(minutes=1)))
+    entry = await setup(hass, **{OPT_CAR_CHANGE_SETTLE_S: 0})
+    changed = async_capture_events(hass, EVENT_CAR_CHANGED)
+    other = syn.order(combined="arriving", car_no=syn.CAR_NO + 1, assigned=ASSIGNED)
+    mock_api(aioclient_mock, syn.order_list(other), syn.detail(other, []))
+    await refresh(hass, entry)
+    assert [e.data["car_no"] for e in changed] == [syn.CAR_NO + 1]

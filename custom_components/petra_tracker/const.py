@@ -25,6 +25,7 @@ OPT_ETA_GRANULARITY_MIN = "eta_granularity_min"
 OPT_HEARTBEAT_MIN = "heartbeat_min"
 OPT_QUIET_HEARTBEAT_MIN = "quiet_heartbeat_min"
 OPT_LATE_WARNING_MIN = "late_warning_min"
+OPT_CAR_CHANGE_SETTLE_S = "car_change_settle_s"
 OPT_FAILURE_ALERT_MIN = "failure_alert_min"
 OPT_TRACK_ONBOARD = "track_onboard"
 OPT_ASSUMED_SPEED_KMH = "assumed_speed_kmh"
@@ -44,6 +45,7 @@ DEFAULT_OPTIONS: dict[str, int | float | bool] = {
     OPT_HEARTBEAT_MIN: 0,
     OPT_QUIET_HEARTBEAT_MIN: 0,
     OPT_LATE_WARNING_MIN: 1,
+    OPT_CAR_CHANGE_SETTLE_S: 30,
     OPT_FAILURE_ALERT_MIN: 3,
     OPT_TRACK_ONBOARD: True,
     OPT_ASSUMED_SPEED_KMH: 25,

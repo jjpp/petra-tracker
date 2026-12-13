@@ -13,11 +13,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 
-from .models import GpsFix, LatLon, Phase, Trip
+from .models import GpsFix, LatLon, Phase, Trip, haversine_m
 
 STRAIGHT_LINE = "straight_line"
 
-EARTH_RADIUS_M = 6_371_000.0
 ARRIVED_RADIUS_M = 60.0
 GPS_STALE_AFTER = timedelta(minutes=5)
 
@@ -49,14 +48,6 @@ class Eta:
     gps_stale: bool = False
     approximate: bool = False  # e.g. pooled trip: car may stop elsewhere first
     routing: str | None = None  # engine used for a GPS-based ETA
-
-
-def haversine_m(a: LatLon | GpsFix, b: LatLon | GpsFix) -> float:
-    p = math.pi / 180
-    dlat = (b.lat - a.lat) * p
-    dlon = (b.lon - a.lon) * p
-    h = math.sin(dlat / 2) ** 2 + math.cos(a.lat * p) * math.cos(b.lat * p) * math.sin(dlon / 2) ** 2
-    return 2 * EARTH_RADIUS_M * math.asin(math.sqrt(h))
 
 
 def drive_minutes(distance_m: float, params: EtaParams) -> float:
@@ -105,17 +96,22 @@ def estimate_eta(
             minutes = math.ceil((trip.scheduled_pickup - now).total_seconds() / 60)
             return Eta(max(minutes, 0), Leg.TO_PICKUP, EtaSource.SCHEDULE, approximate=pooled)
         return None
-    if trip.phase is Phase.AT_PICKUP:
+    if trip.phase is Phase.AT_PICKUP and not trip.gps_stuck:
         return Eta(0, Leg.TO_PICKUP, EtaSource.ARRIVED, last_fix=fix.time if fix else None)
-    # A car on its way without a position (just assigned, car changed, or the
-    # detail request failed): the ETA is unknown. The schedule is no stand-in
+    # A car on its way without a position (just assigned, car changed, it keeps
+    # sending an old position, or the detail request failed): the ETA is unknown. The schedule is no stand-in
     # here: right after a car change it said 35 min for a car 8 min away.
     return None
 
 
 def location_unknown(trip: Trip, track_onboard: bool = True) -> bool:
     """The car is driving to a stop, but there is no GPS position for it."""
-    driving = trip.phase is Phase.APPROACHING or (trip.phase is Phase.ONBOARD and track_onboard)
+    driving = (
+        trip.phase is Phase.APPROACHING
+        or (trip.phase is Phase.ONBOARD and track_onboard)
+        # "Arrived" is taken at its word unless the position is known to be wrong.
+        or (trip.phase is Phase.AT_PICKUP and trip.gps_stuck)
+    )
     return driving and trip.last_fix is None
 
 

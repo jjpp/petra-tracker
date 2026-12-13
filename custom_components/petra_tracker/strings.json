@@ -78,6 +78,7 @@
           "eta_granularity_min": "Fire ETA event when ETA changes by at least",
           "heartbeat_min": "Heartbeat every … minutes during a trip (0 = off)",
           "late_warning_min": "Warn if no car is assigned this long before pickup (0 = at pickup time)",
+          "car_change_settle_s": "Announce a changed car once it has kept the trip for (0 = at once)",
           "failure_alert_min": "Fire connection-degraded event after failing for",
           "track_onboard": "Track the car after pickup (ETA to destination)",
           "assumed_speed_kmh": "Assumed average speed for ETA",
@@ -96,6 +97,7 @@
           "routing_api_key": "Needed for the public OpenRouteService server (free key at openrouteservice.org).",
           "waze_region": "Only used with Waze.",
           "end_near_destination_m": "Drivers often end the trip shortly before reaching the destination (seen: 300-550 m before the school). A trip ended farther away is reported as ended before the destination, with an estimated arrival.",
+          "car_change_settle_s": "A trip is sometimes passed between several cars within minutes. Low values announce nearly every car, higher values only the one that keeps the trip. A new car at the pickup is always announced at once. Cars that come and go between two polls are not seen.",
           "heartbeat_min": "A periodic \"still on the way, ETA N min\" event, regardless of other events.",
           "quiet_heartbeat_min": "Only when the trip had no status change, ETA change or heartbeat for this long, e.g. the car is stuck and the ETA has not changed. Counts this integration's events: if your automation ignores ETA changes, use the periodic heartbeat instead."
         }
@@ -147,6 +149,7 @@
           "onboard": "On board",
           "finished": "Finished",
           "cancelled": "Cancelled",
+          "no_show": "No-show (not picked up)",
           "unknown": "Unknown"
         }
       },

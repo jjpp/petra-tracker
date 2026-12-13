@@ -4,7 +4,8 @@ blueprint:
   description: >-
     Push notifications and/or spoken announcements for school / service transport trips
     tracked by the Petra Trip Tracker integration: car on its way, at pickup, picked up,
-    arrived, cancelled, no car assigned shortly before pickup, car changed, ETA updates, and
+    arrived, not picked up (no-show), cancelled, no car assigned shortly before pickup, car
+    changed, ETA updates, and
     problems with the tracking itself.
 
 
@@ -18,6 +19,9 @@ blueprint:
     notify_on:
       name: Notify about
       description: >-
+        "NOT picked up" is sent when the driver ends the trip without the child; it is also
+        sent whenever "Arrived" is selected, so automations made before it existed get it too
+        (empty its text to turn it off).
         "No car assigned" fires once per trip when it is still only booked shortly before
         pickup (the lead time is an integration option, default 1 minute) or after the
         pickup time has passed. ETA updates fire whenever the ETA changes by at least the
@@ -27,6 +31,7 @@ blueprint:
         - at_pickup
         - onboard
         - finished
+        - no_show
         - cancelled
         - car_not_assigned
         - car_changed
@@ -45,6 +50,8 @@ blueprint:
               value: onboard
             - label: Arrived (trip finished)
               value: finished
+            - label: NOT picked up (driver ended the trip as a no-show)
+              value: no_show
             - label: Trip cancelled
               value: cancelled
             - label: No car assigned shortly before / after pickup time
@@ -193,6 +200,20 @@ blueprint:
           default: "{child}'s trip was ended {distance} from the destination; expected around {arrival_time}."
           selector:
             text:
+        msg_no_show:
+          name: NOT picked up (no-show)
+          description: The driver ended the trip without the child getting in.
+          default: "{child} was NOT picked up: the driver ended the trip as a no-show (booked pickup {pickup_time})."
+          selector:
+            text:
+        msg_finished_no_pickup:
+          name: Trip ended, but no pickup recorded
+          description: >-
+            The trip was ended, but the service never reported that the child got in. Sent
+            instead of "Arrived".
+          default: "{child}'s trip was ended, but no pickup was recorded. Please check where {child} is."
+          selector:
+            text:
         msg_cancelled:
           name: Trip cancelled
           default: "{child}'s trip was cancelled."
@@ -211,7 +232,8 @@ blueprint:
         msg_car_changed:
           name: Car changed
           description: >-
-            Another car took over the trip. The new car usually has no position yet; the ETA
+            Another car took over the trip. How long it must keep the trip before this is sent is
+            an integration option (default 30 s). The new car often has no position yet; the ETA
             follows as an ETA update once it has one.
           default: "{child}'s taxi was changed from car {old_car} to car {car}."
           selector:
@@ -223,7 +245,9 @@ blueprint:
             text:
         msg_eta_unknown:
           name: ETA changed, location not known
-          description: The car on its way stopped sending its position, so the ETA is unknown.
+          description: >-
+            The car on its way stopped sending its position, or keeps sending an old one, so
+            the ETA is unknown.
           default: "{child}'s taxi: location not known."
           selector:
             text:
@@ -284,6 +308,11 @@ blueprint:
         word_finished:
           name: 'Status "arrived"'
           default: arrived
+          selector:
+            text:
+        word_no_show:
+          name: 'Status "no-show"'
+          default: not picked up
           selector:
             text:
         word_cancelled:
@@ -374,6 +403,8 @@ variables:
     onboard: !input msg_onboard
     finished: !input msg_finished
     finished_away: !input msg_finished_away
+    finished_no_pickup: !input msg_finished_no_pickup
+    no_show: !input msg_no_show
     cancelled: !input msg_cancelled
     car_not_assigned: !input msg_car_not_assigned
     car_not_assigned_late: !input msg_car_not_assigned_late
@@ -387,6 +418,7 @@ variables:
     schema_drift: !input msg_schema_drift
   text_key: >-
     {% if kind == 'car_not_assigned' and ev.get('pickup_passed') %}car_not_assigned_late
+    {%- elif kind == 'finished' and ev.get('pickup_recorded') == false %}finished_no_pickup
     {%- elif kind == 'finished' and ev.get('ended_at_destination') == false %}finished_away
     {%- elif kind == 'at_pickup' and at_pickup_far_m | float(0) > 0 and ev.get('distance_m') is not none
          and ev.get('distance_m') > at_pickup_far_m | float(0) %}at_pickup_away
@@ -401,6 +433,7 @@ variables:
       at_pickup: !input word_at_pickup
       onboard: !input word_onboard
       finished: !input word_finished
+      no_show: !input word_no_show
       cancelled: !input word_cancelled
       unknown: !input word_unknown
     leg:
@@ -459,7 +492,9 @@ variables:
 
 conditions:
   - condition: template
-    value_template: "{{ kind in notify_on and message | trim != '' }}"
+    value_template: >-
+      {{ (kind in notify_on or (kind == 'no_show' and 'finished' in notify_on))
+         and message | trim != '' }}
   # Child filter (account-level events have no person and always pass).
   - condition: template
     value_template: >-

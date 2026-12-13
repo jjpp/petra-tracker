@@ -32,6 +32,8 @@ EVENT_CAR_CHANGED = "car_changed"
 
 STATE_FORMAT_VERSION = 1
 DEFAULT_RESTORE_MAX_AGE = timedelta(minutes=30)
+# Polls are not exactly evenly spaced; do not wait another poll for a second or two.
+POLL_JITTER = timedelta(seconds=2)
 
 
 @dataclass
@@ -42,6 +44,9 @@ class TrackerSettings:
     quiet_heartbeat_interval: timedelta | None = None
     # Warn when a trip is still only booked this long before pickup (None = off).
     late_warning_lead: timedelta | None = timedelta(minutes=1)
+    # A trip can be passed between several cars before one takes it: a new car is
+    # announced once it kept the trip this long (0 = at once), or is at the pickup.
+    car_change_settle: timedelta = timedelta(seconds=30)
     track_onboard: bool = True
     # A trip ended within this distance of the destination counts as arrived.
     end_near_destination_m: float = END_NEAR_DESTINATION_M
@@ -72,17 +77,19 @@ class _Memory:
     phase_by_trip: dict[int, Phase] = field(default_factory=dict)
     # Last announced ETA; None = announced as unknown (car without a position).
     announced_eta: dict[int, int | None] = field(default_factory=dict)
-    # Car seen while the trip was under way (a car number on a mere booking is
+    # Last announced car of a trip under way (a car number on a mere booking is
     # only a plan and changes freely, so it does not count).
     car_by_trip: dict[int, int] = field(default_factory=dict)
+    # A different car, not announced yet, and since when it has the trip.
+    new_car: dict[int, tuple[int, datetime]] = field(default_factory=dict)
     last_heartbeat: dict[int, datetime] = field(default_factory=dict)
     late_warned: set[int] = field(default_factory=set)
     last_event_at: dict[int, datetime] = field(default_factory=dict)  # any event for the trip
 
     def prune(self, keep: set[int]) -> None:
         """Forget trips that are no longer in the API window (e.g. yesterday's)."""
-        for d in (self.phase_by_trip, self.announced_eta, self.car_by_trip, self.last_heartbeat,
-                  self.last_event_at):
+        for d in (self.phase_by_trip, self.announced_eta, self.car_by_trip, self.new_car,
+                  self.last_heartbeat, self.last_event_at):
             for ref in [r for r in d if r not in keep]:
                 del d[ref]
         self.late_warned &= keep
@@ -162,7 +169,11 @@ class TripTracker:
             if name is None and known_persons:
                 name = known_persons.get(pid)
             for t in ptrips:
-                if t.phase is Phase.FINISHED and t.book_ref not in self._endings:
+                if (
+                    t.phase is Phase.FINISHED
+                    and t.book_ref not in self._endings
+                    and self._was_picked_up(t)
+                ):
                     ending = trip_ending(t, s.eta_params, s.end_near_destination_m)
                     if ending is not None:
                         self._endings[t.book_ref] = ending
@@ -180,12 +191,13 @@ class TripTracker:
             person_events: list[TrackerEvent] = []
             car_changed: set[int] = set()
             for t in ptrips:
-                person_events.extend(self._phase_events(t, persons[pid] if t is trip else None, name, now))
-                person_events.extend(self._late_events(t, name, now))
-                car_events = self._car_events(t, persons[pid] if t is trip else None, name)
-                if car_events:
+                # Car first, so that "arrived" etc. stays the latest message.
+                car_events = self._car_events(t, persons[pid] if t is trip else None, name, now)
+                if car_events or t.book_ref in self._mem.new_car:
                     car_changed.add(t.book_ref)
                 person_events.extend(car_events)
+                person_events.extend(self._phase_events(t, persons[pid] if t is trip else None, name, now))
+                person_events.extend(self._late_events(t, name, now))
             if trip is not None:
                 # Right after a car change the new car has no position yet; the
                 # car change itself says so, no separate "location unknown".
@@ -258,6 +270,10 @@ class TripTracker:
             "scheduled_pickup": trip.scheduled_pickup.isoformat() if trip.scheduled_pickup else None,
         }
 
+    def _was_picked_up(self, trip: Trip) -> bool:
+        """The passenger got in: recorded by the service, or seen on board before."""
+        return trip.pickup_recorded or self._mem.phase_by_trip.get(trip.book_ref) is Phase.ONBOARD
+
     def _location_known(self, trip: Trip) -> bool | None:
         """False: the car is on its way but its position is not known. None: no
         car on the way (not assigned yet, or the trip is over)."""
@@ -290,6 +306,8 @@ class TripTracker:
             "distance_m": round(distance) if distance is not None else None,
         }
         if trip.phase is Phase.FINISHED:
+            # False: do not claim that the passenger arrived.
+            data["pickup_recorded"] = trip.pickup_recorded or old is Phase.ONBOARD
             ending = self._endings.get(trip.book_ref)
             data["ended_at_destination"] = ending.at_destination if ending else None
             data["end_distance_m"] = round(ending.distance_m) if ending else None
@@ -326,15 +344,26 @@ class TripTracker:
         ]
 
     def _car_events(
-        self, trip: Trip, state: PersonState | None, name: str | None
+        self, trip: Trip, state: PersonState | None, name: str | None, now: datetime
     ) -> list[TrackerEvent]:
-        """The car of a trip under way was replaced by another one."""
+        """The car of a trip under way was replaced by another one (and that one
+        kept the trip for a while)."""
+        ref, mem = trip.book_ref, self._mem
         if trip.phase not in ACTIVE_PHASES or trip.car_no is None:
+            mem.new_car.pop(ref, None)
             return []
-        old = self._mem.car_by_trip.get(trip.book_ref)
-        self._mem.car_by_trip[trip.book_ref] = trip.car_no
-        if old is None or old == trip.car_no:
+        old = mem.car_by_trip.setdefault(ref, trip.car_no)
+        if old == trip.car_no:
+            mem.new_car.pop(ref, None)
             return []
+        car, since = mem.new_car.get(ref, (None, now))
+        if car != trip.car_no:
+            since = now
+        if trip.phase is Phase.APPROACHING and now - since < self.settings.car_change_settle - POLL_JITTER:
+            mem.new_car[ref] = (trip.car_no, since)
+            return []
+        mem.new_car.pop(ref, None)
+        mem.car_by_trip[ref] = trip.car_no
         eta = state.eta if state else None
         return [
             TrackerEvent(

@@ -52,6 +52,7 @@ Cross-cutting: resilience to schema/API change, and capture (HA-side, opt-in) of
     **no person-event array**.
 - **State machine** (use list `combinedStatus`):
   `booked → arriving → arrived → personIn → concluded` (+ `deleted`, `cancelled`, `noshow`).
+  Observed no-show: `completed` with person events 3 and 2, no 0 (normalised to `no_show`).
   `persons[].type`: 3 = arrived@pickup, 0 = picked up (=`tripStarted`), 1 = dropped off (=`tripEnded`).
 - **GPS:** `status.gpsPositions = [{timeStamp, x=lon, y=lat}]`, **plain decimal degrees**,
   a fix every ~30–60 s, cumulative, covering **approach AND onboard** legs.

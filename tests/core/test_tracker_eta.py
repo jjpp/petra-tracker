@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 
+import pytest
+
 from custom_components.petra_tracker.core.eta import EtaParams, EtaSource, Leg, estimate_eta
 from custom_components.petra_tracker.core.models import Phase, parse_order, parse_order_list
 from custom_components.petra_tracker.core.tracker import (
@@ -504,12 +506,14 @@ def test_car_change_is_announced_without_a_schedule_eta():
     tracker = warm_tracker()
     track = syn.approach_track(ASSIGNED, 8)
     driving(1, track[:1], ASSIGNED, tracker)
-    persons, evs = driving(2, [], ASSIGNED + timedelta(seconds=45), tracker)
+    _, evs = driving(2, [], ASSIGNED + timedelta(seconds=45), tracker)
+    assert evs == []  # it may be passed on again; no "location unknown" either
+    _, evs = driving(2, [], ASSIGNED + timedelta(seconds=75), tracker)
     assert [e.type for e in evs] == [EVENT_CAR_CHANGED]  # no "location unknown" on top
     d = evs[0].data
     assert (d["old_car_no"], d["car_no"], d["status"]) == (1, 2, "approaching")
     assert d["eta_minutes"] is None and d["location_known"] is False
-    _, evs = driving(2, track[1:2], ASSIGNED + timedelta(seconds=60), tracker)
+    _, evs = driving(2, track[1:2], ASSIGNED + timedelta(seconds=105), tracker)
     (eta,) = [e for e in evs if e.type == EVENT_ETA_CHANGED]
     assert eta.data["old_eta"] is None and 1 <= eta.data["new_eta"] <= 10
 
@@ -528,7 +532,8 @@ def test_car_change_memory_survives_restart():
     saved = json.loads(json.dumps(before.export_state(ASSIGNED)))
     after = TripTracker()
     assert after.restore_state(saved, ASSIGNED + timedelta(minutes=1))
-    _, evs = driving(2, [], ASSIGNED + timedelta(minutes=1), after)
+    driving(2, [], ASSIGNED + timedelta(minutes=1), after)
+    _, evs = driving(2, [], ASSIGNED + timedelta(minutes=4), after)
     assert [e.data["old_car_no"] for e in evs if e.type == EVENT_CAR_CHANGED] == [1]
 
 
@@ -540,3 +545,116 @@ def test_restore_accepts_unknown_eta_and_older_state_without_cars():
     assert TripTracker().restore_state(saved, ASSIGNED + timedelta(minutes=1))
     del saved["car_by_trip"]  # saved by 0.9
     assert TripTracker().restore_state(saved, ASSIGNED + timedelta(minutes=1))
+
+
+@pytest.mark.parametrize(("settle_s", "expected"), [
+    (0, [(1, 2), (2, 3), (3, 1), (1, 4), (4, 5)]),
+    (30, [(1, 2), (2, 1), (1, 4), (4, 5)]),  # car 3 was seen in one poll only
+    (180, [(1, 5)]),  # only the car that keeps the trip
+])
+def test_car_change_settle_time(settle_s, expected):
+    tracker = warm_tracker(TrackerSettings(car_change_settle=timedelta(seconds=settle_s)))
+    track = syn.approach_track(ASSIGNED, 8)
+    seen = []
+    # One poll per 30 s (a little early at times); the car that has the trip at each.
+    cars = [1, 1] + [2] * 2 + [3] + [1] * 2 + [4] * 4 + [5] * 8
+    for i, car in enumerate(cars):
+        _, evs = driving(car, track[:1], ASSIGNED + timedelta(seconds=30 * i - i % 2), tracker)
+        seen += [(e.data["old_car_no"], e.data["car_no"]) for e in evs if e.type == EVENT_CAR_CHANGED]
+    assert seen == expected
+
+
+def test_new_car_at_pickup_is_announced_at_once_and_before_the_arrival():
+    tracker = warm_tracker()
+    track = syn.approach_track(ASSIGNED, 8)
+    driving(1, track[:1], ASSIGNED, tracker)
+    driving(2, track[:1], ASSIGNED + timedelta(seconds=30), tracker)
+    _, evs = driving(2, track, ASSIGNED + timedelta(minutes=1), tracker,
+                     combined="arrived", state="customer")
+    assert [e.type for e in evs][:2] == [EVENT_CAR_CHANGED, EVENT_STATE_CHANGED]
+
+
+# -- not picked up --------------------------------------------------------------------
+
+def _ended_without_pickup(combined="completed", events=((3, ARRIVED), (2, STARTED))):
+    return syn.order(combined=combined, car_no=syn.CAR_NO, assigned=ASSIGNED, started=ARRIVED,
+                     ended=STARTED, events=list(events))
+
+
+def _at_pickup_tracker():
+    tracker = warm_tracker()
+    driving(syn.CAR_NO, syn.approach_track(ASSIGNED, 10), ARRIVED, tracker,
+            combined="arrived", state="customer", events=[(3, ARRIVED)])
+    return tracker
+
+
+def test_no_show_is_not_reported_as_finished():
+    tracker = _at_pickup_tracker()
+    persons, evs = _poll(tracker, _ended_without_pickup(), [(STARTED, *syn.PICKUP)], STARTED)
+    (ev,) = [e for e in evs if e.type == EVENT_STATE_CHANGED]
+    assert ev.data["new_status"] == "no_show" and ev.data["eta_minutes"] is None
+    assert "estimated_arrival" not in ev.data
+    p = persons[syn.PERSON_ID]
+    assert p.phase is Phase.NO_SHOW and p.eta is None and p.ending is None
+
+
+def test_trip_ended_without_recorded_pickup_claims_no_arrival():
+    """Safety net, should the service use yet another code."""
+    tracker = _at_pickup_tracker()
+    persons, evs = _poll(tracker, _ended_without_pickup(events=[(3, ARRIVED)]),
+                         [(STARTED, *syn.PICKUP)], STARTED)
+    (ev,) = [e for e in evs if e.type == EVENT_STATE_CHANGED]
+    assert ev.data["new_status"] == "finished" and ev.data["pickup_recorded"] is False
+    assert ev.data["estimated_arrival"] is None and ev.data["ended_at_destination"] is None
+    assert persons[syn.PERSON_ID].ending is None
+
+
+def test_normal_trip_has_pickup_recorded():
+    _, events = run_timeline(TrackerSettings())
+    last = [e for _, e in events if e.type == EVENT_STATE_CHANGED][-1]
+    assert last.data["new_status"] == "finished" and last.data["pickup_recorded"] is True
+
+
+def test_no_show_mark_is_ignored_if_the_child_got_in_after_all():
+    o = _ended_without_pickup("concluded", [(2, ARRIVED), (0, STARTED), (1, ENDED)])
+    assert parse_order(o).phase is Phase.FINISHED
+
+
+# -- a car that keeps sending an old position --------------------------------------------
+
+FAR = (syn.PICKUP[0] + 0.2, syn.PICKUP[1])  # ~22 km away
+NEAR = (syn.PICKUP[0] + 0.01, syn.PICKUP[1])  # ~1.1 km away
+
+
+def _standing(at, minutes, start=ASSIGNED):
+    return [(start + timedelta(seconds=30 * i), *at) for i in range(minutes * 2 + 1)]
+
+
+def _arriving_trip(gps):
+    return trip_with_gps(syn.order(combined="arriving", car_no=syn.CAR_NO, assigned=ASSIGNED), gps)
+
+
+def test_position_repeated_far_away_is_not_a_location():
+    assert _arriving_trip(_standing(FAR, 4)).last_fix is not None
+    trip = _arriving_trip(_standing(FAR, 5))
+    assert trip.last_fix is None and estimate_eta(trip, T0, EtaParams()) is None
+
+
+def test_car_waiting_near_the_pickup_keeps_its_location():
+    assert _arriving_trip(_standing(NEAR, 15)).last_fix is not None
+
+
+def test_jump_back_to_an_old_position_is_not_a_location():
+    old = _standing(FAR, 2)
+    press = (old[-1][0] + timedelta(seconds=20), *NEAR)  # button press: a real position
+    back = (old[-1][0] + timedelta(seconds=30), *FAR)
+    assert _arriving_trip([*old, press]).last_fix is not None
+    assert _arriving_trip([*old, press, back]).last_fix is None
+    on = (back[0] + timedelta(seconds=30), NEAR[0] - 0.002, NEAR[1])
+    assert _arriving_trip([*old, press, back, on]).last_fix is not None  # moving again
+
+
+def test_arrived_with_a_stuck_position_has_no_eta():
+    o = syn.order(combined="arrived", state="customer", car_no=syn.CAR_NO, assigned=ASSIGNED)
+    assert estimate_eta(trip_with_gps(o, _standing(FAR, 6)), T0, EtaParams()) is None
+    assert estimate_eta(trip_with_gps(o, []), T0, EtaParams()).minutes == 0

@@ -286,3 +286,36 @@ async def test_arrived_far_away_custom_threshold(hass, setup_blueprint):
     assert [c.data["message"] for c in notify] == [
         "Alex's taxi reports it has arrived, but is still 150 m away (about 1 min)."
     ]
+
+
+NO_SHOW = "Alex was NOT picked up: the driver ended the trip as a no-show (booked pickup 07:50)."
+
+
+async def test_no_show_is_sent_by_default(hass, setup_blueprint):
+    notify, _ = await setup_blueprint()
+    await fire(hass, "state_changed", **state("no_show", "at_pickup"))
+    assert [c.data["message"] for c in notify] == [NO_SHOW]
+
+
+async def test_no_show_reaches_automations_saved_before_it_existed(hass, setup_blueprint):
+    notify, _ = await setup_blueprint(notify_on=["approaching", "finished"])
+    await fire(hass, "state_changed", **state("no_show", "at_pickup"))
+    assert [c.data["message"] for c in notify] == [NO_SHOW]
+
+
+async def test_no_show_not_sent_to_eta_only_automations(hass, setup_blueprint):
+    notify, _ = await setup_blueprint(notify_on=["eta_changed"])
+    await fire(hass, "state_changed", **state("no_show", "at_pickup"))
+    assert notify == []
+
+
+async def test_finished_without_recorded_pickup_asks_to_check(hass, setup_blueprint):
+    notify, _ = await setup_blueprint()
+    await fire(hass, "state_changed", **state("finished", "at_pickup", pickup_recorded=False,
+                                              ended_at_destination=None))
+    await fire(hass, "state_changed", **state("finished", "onboard", pickup_recorded=True,
+                                              ended_at_destination=True))
+    assert [c.data["message"] for c in notify] == [
+        "Alex's trip was ended, but no pickup was recorded. Please check where Alex is.",
+        "Alex has arrived.",
+    ]

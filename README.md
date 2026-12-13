@@ -74,7 +74,7 @@ Per child (device *"\<name\> transport"*):
 
 | Entity | Meaning |
 |---|---|
-| `sensor.<name>_transport_trip_status` | `idle`, `scheduled`, `approaching`, `at_pickup`, `onboard`, `finished`, `cancelled`, `unknown`; attributes include the raw API status, `pooling_allowed` (operator may share the car), `coordinated_position` (> 1 = other stops first) and `booking_attributes` (e.g. `SKOLTUR`) |
+| `sensor.<name>_transport_trip_status` | `idle`, `scheduled`, `approaching`, `at_pickup`, `onboard`, `finished`, `no_show`, `cancelled`, `unknown`; attributes include the raw API status, `pooling_allowed` (operator may share the car), `coordinated_position` (> 1 = other stops first) and `booking_attributes` (e.g. `SKOLTUR`) |
 | `sensor.<name>_transport_eta` | minutes to the next waypoint; attributes `leg` (`to_pickup`/`to_destination`), `source` (`schedule` before a car is assigned, `gps`, `arrived`), `distance_m`, `approximate`, `location_known`; unknown while a car on its way has no position |
 | `device_tracker.<name>_transport_car` | live car position during a trip (shows on the HA map) |
 | `binary_sensor.<name>_transport_trip_active` | on while a car is on its way / at pickup / onboard |
@@ -95,7 +95,8 @@ The easiest way to get notified is the included blueprint:
 `https://github.com/jjpp/petra-tracker/blob/main/blueprints/automation/petra_tracker/trip_notifications.yaml`),
 then *Create automation* from it and choose:
 
-- **what to be told about**: car on its way, at pickup, picked up, arrived, cancelled,
+- **what to be told about**: car on its way, at pickup, picked up, arrived, **NOT picked up**
+  (the driver ended the trip as a no-show), cancelled,
   **no car assigned shortly before / after the pickup time**, **the car was changed** during the
   trip, ETA changes, a periodic update, and
   problems with the tracking itself (no connection, token expiring, API changed);
@@ -182,16 +183,23 @@ mention blueprint changes.
 The blueprint is built on these events; use them directly for your own automations. All trip
 events include `person_name`, `book_ref`, `car_no` and `scheduled_pickup`.
 
+**Not picked up:** when the driver ends a trip without the child, the status becomes `no_show`,
+never `finished`. How the service marks this is undocumented and was inferred from one trip. As a
+safety net, a trip that ends with no recorded pickup at all has `pickup_recorded: false`, and the
+blueprint asks you to check instead of saying "has arrived".
+
 **Location not known:** while a car is on its way but has not sent a position (right after it is
-assigned or changed, or when the service's position data fails), there is no ETA: the ETA sensor
+assigned or changed, or when the service's position data fails), or keeps sending an old one (the
+same position for 5 minutes more than 2 km from both pickup and destination, or an impossible jump
+back to it), there is no ETA: the ETA sensor
 is unknown and events carry `location_known: false` and no ETA. Before a car is assigned, the ETA
 is the time until the booked pickup.
 
 | Event | When | Data |
 |---|---|---|
-| `petra_tracker_state_changed` | trip status changes | `person_name`, `old_status`, `new_status`, `eta_minutes`, `distance_m`, `car_no`, `scheduled_pickup`, …; for `finished` also `ended_at_destination`, `end_distance_m`, `estimated_arrival` |
+| `petra_tracker_state_changed` | trip status changes | `person_name`, `old_status`, `new_status`, `eta_minutes`, `distance_m`, `car_no`, `scheduled_pickup`, …; for `finished` also `pickup_recorded` (`false` = the service never reported that the child got in), `ended_at_destination`, `end_distance_m`, `estimated_arrival` |
 | `petra_tracker_car_not_assigned` | once per trip: still only *booked* *N* minutes before pickup (default 1) or after the pickup time | `person_name`, `scheduled_pickup`, `minutes_to_pickup` (negative = late), `pickup_passed` |
-| `petra_tracker_car_changed` | another car took over a trip that is under way | `old_car_no`, `car_no` (the new car), `status`, `eta_minutes`, `location_known` |
+| `petra_tracker_car_changed` | another car took over a trip that is under way and kept it for a configurable time (default 30 s), or is at the pickup | `old_car_no`, `car_no` (the new car), `status`, `eta_minutes`, `location_known` |
 | `petra_tracker_eta_changed` | ETA changed by ≥ the configured granularity (default 1 min), or became unknown / known again | `old_eta`, `new_eta` (`null` = location not known), `leg`, `status`, `location_known` |
 | `petra_tracker_heartbeat` | during a trip: every *N* minutes (`reason: periodic`) and/or when nothing else was emitted for *M* minutes (`reason: quiet`, e.g. the car is stuck); both off by default | `status`, `eta_minutes`, `leg`, `reason`, `quiet_for_min` |
 | `petra_tracker_connection_degraded` / `_restored` | API failing for ≥ *N* minutes (default 3) / back | `failed_for_s`, `trip_active` |
@@ -212,7 +220,9 @@ state: state triggers also fire when an entity comes back after a restart (e.g. 
 
 Poll interval during a trip (30 s) and when idle (10 min), fast-poll lead time before a pickup
 (45 min), ETA event granularity (1 min), periodic heartbeat (off), heartbeat after *M* quiet minutes (off), "no car assigned" warning lead time
-(1 min; 0 = at pickup time), connection-alert delay (3 min), track the
+(1 min; 0 = at pickup time), how long a changed car must keep the trip before it is announced
+(30 s; 0 = at once; a trip can be passed between several cars within minutes, so raise it to hear
+only about the car that stays), connection-alert delay (3 min), track the
 car after pickup (on), assumed speed for the straight-line ETA (25 km/h), ETA routing engine (straight
 line) with its server URL / API key / Waze region, telemetry (off) and its retention (30 days).
 
